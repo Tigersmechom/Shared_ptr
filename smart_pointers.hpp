@@ -26,13 +26,13 @@ struct BlockRegular : BaseControl {
     BaseControl::impl = &helper;
   }
 
-  static void destroy(BaseControl* block) {
+  __attribute__((always_inline)) static void destroy(BaseControl* block) {
     using This = BlockRegular<U, Del, Alloc>;
     This* ptr = reinterpret_cast<This*>(block);
     ptr->deleter(ptr->ptr);
   }
 
-  static void deler(BaseControl* block) {
+  __attribute__((always_inline)) static void deallocate(BaseControl* block) {
     using This = BlockRegular<U, Del, Alloc>;
     This* ptr = reinterpret_cast<This*>(block);
     using BlockAlloc =
@@ -45,10 +45,13 @@ struct BlockRegular : BaseControl {
 
   static void helper(Switch num, BaseControl* block) {
     int point = static_cast<int>(num);
-    if (point == 0) {
-      destroy(block);
-    } else {
-      deler(block);
+    switch (point) {
+      case 0:
+        destroy(block);
+        break;
+      case 1:
+        deallocate(block);
+        break;
     }
   }
 };
@@ -107,74 +110,33 @@ struct BlockShared : BaseControl {
 
 template <typename T>
 class SharedPtr {
- private:
-  T* ptr_ = nullptr;
-  BaseControl* block_ = nullptr;
-
-  void destroy() {
-    if (block_ == nullptr) {
-      return;
-    }
-    --block_->shared_count;
-    if (block_->shared_count == 0) {
-      block_->impl(BaseControl::Switch::Destroyer, block_);
-      if (block_->weak_count == 0) {
-        block_->impl(BaseControl::Switch::Deleter, block_);
-        ;
-      }
-    }
-    ptr_ = nullptr;
-    block_ = nullptr;
-  }
-
-  template <typename Allocator, typename... Args>
-  void help_create(Allocator&& alloc, Args&&... args) {
-    using Traits = std::allocator_traits<Allocator>;
-    auto* data = Traits::allocate(alloc, 1);
-    try {
-      Traits::construct(alloc, data, std::forward<Args>(args)...);
-    } catch (...) {
-      Traits::deallocate(alloc, data, 1);
-      throw;
-    }
-    block_ = data;
-    ptr_ = data->ptr;
-  }
-
  public:
-  template <typename>
-  friend class SharedPtr;
-
-  template <typename>
-  friend class WeakPtr;
-
-  template <typename Type, typename... Args>
-  friend SharedPtr<Type> MakeShared(Args&&...);
-  template <typename Type, typename Allocator, typename... Args>
-  friend SharedPtr<Type> AllocateShared(Allocator, Args&&...);
-
   SharedPtr() = default;
 
   SharedPtr(std::nullptr_t) {}
 
   SharedPtr(T* ptr) {
-    std::allocator<BlockRegular<T>> alloc;
-    help_create(std::move(alloc), ptr);
+    if (ptr != nullptr) {
+      help_create(std::allocator<BlockRegular<T>>(), ptr);
+    }
   }
 
   template <typename Del>
   SharedPtr(T* ptr, Del deleter) {
-    std::allocator<BlockRegular<T, Del>> alloc;
-    help_create(std::move(alloc), ptr, std::move(deleter));
+    if (ptr != nullptr) {
+      help_create(std::allocator<BlockRegular<T, Del>>(), ptr,
+                  std::move(deleter));
+    }
   }
 
   template <typename Del, typename Alloc>
   SharedPtr(T* ptr, Del deleter, Alloc allocator) {
     using BlockAlloc = typename std::allocator_traits<
         Alloc>::template rebind_alloc<BlockRegular<T, Del, Alloc>>;
-    BlockAlloc alloc(allocator);
-    help_create(std::move(alloc), ptr, std::move(deleter),
-                std::move(allocator));
+    if (ptr != nullptr) {
+      help_create(BlockAlloc(allocator), ptr, std::move(deleter),
+                  std::move(allocator));
+    }
   }
 
   template <typename U>
@@ -257,26 +219,53 @@ class SharedPtr {
   T* get() const { return ptr_; }
   T& operator*() const { return *ptr_; }
   T* operator->() const { return ptr_; }
-};
 
-template <typename T, typename... Args>
-SharedPtr<T> MakeShared(Args&&... args) {
-  SharedPtr<T> ans;
-  using Block = BlockShared<T>;
-  using BlockAlloc = std::allocator<Block>;
-  BlockAlloc alloc;
-  using Traits = std::allocator_traits<BlockAlloc>;
-  auto* data = Traits::allocate(alloc, 1);
-  try {
-    Traits::construct(alloc, data, std::forward<Args>(args)...);
-  } catch (...) {
-    Traits::deallocate(alloc, data, 1);
-    throw;
+ private:
+  T* ptr_ = nullptr;
+  BaseControl* block_ = nullptr;
+
+  void destroy() {
+    if (block_ == nullptr) {
+      return;
+    }
+    --block_->shared_count;
+    if (block_->shared_count == 0) {
+      block_->impl(BaseControl::Switch::Destroyer, block_);
+      if (block_->weak_count == 0) {
+        block_->impl(BaseControl::Switch::Deleter, block_);
+        ;
+      }
+    }
+    ptr_ = nullptr;
+    block_ = nullptr;
   }
-  ans.block_ = data;
-  ans.ptr_ = data->get_ptr();
-  return ans;
-}
+
+  template <typename Allocator, typename... Args>
+  void help_create(Allocator&& alloc, Args&&... args) {
+    using Traits = std::allocator_traits<Allocator>;
+    auto* data = Traits::allocate(alloc, 1);
+    try {
+      Traits::construct(alloc, data, std::forward<Args>(args)...);
+    } catch (...) {
+      Traits::deallocate(alloc, data, 1);
+      throw;
+    }
+    block_ = data;
+    ptr_ = data->ptr;
+  }
+
+  template <typename>
+  friend class SharedPtr;
+
+  template <typename>
+  friend class WeakPtr;
+
+  template <typename Type, typename... Args>
+  friend SharedPtr<Type> MakeShared(Args&&...);
+
+  template <typename Type, typename Allocator, typename... Args>
+  friend SharedPtr<Type> AllocateShared(Allocator, Args&&...);
+};
 
 template <typename T, typename Alloc, typename... Args>
 SharedPtr<T> AllocateShared(Alloc allocator, Args&&... args) {
@@ -298,32 +287,15 @@ SharedPtr<T> AllocateShared(Alloc allocator, Args&&... args) {
   return ans;
 }
 
+template <typename T, typename... Args>
+SharedPtr<T> MakeShared(Args&&... args) {
+  return AllocateShared<T, std::allocator<T>, Args...>(
+      std::allocator<T>(), std::forward<Args>(args)...);
+}
+
 template <typename T>
 class WeakPtr {
- private:
-  T* ptr_ = nullptr;
-  BaseControl* block_ = nullptr;
-
-  void destroy() {
-    if (block_ == nullptr) {
-      return;
-    }
-    --block_->weak_count;
-    if (block_->weak_count == 0 && block_->shared_count == 0) {
-      block_->impl(BaseControl::Switch::Deleter, block_);
-      ;
-    }
-    ptr_ = nullptr;
-    block_ = nullptr;
-  }
-
  public:
-  template <typename>
-  friend class WeakPtr;
-
-  template <typename>
-  friend class SharedPtr;
-
   WeakPtr() = default;
   ~WeakPtr() { destroy(); }
 
@@ -364,9 +336,11 @@ class WeakPtr {
   }
 
   SharedPtr<T> lock() const {
-    // if nullptr or shared_cnt == 0 => UB
-    ++block_->shared_count;
     SharedPtr<T> ans;
+    if (block_ == nullptr || block_->shared_count == 0) {
+      return ans;
+    }
+    ++block_->shared_count;
     ans.block_ = block_;
     ans.ptr_ = ptr_;
     return ans;
@@ -425,4 +399,27 @@ class WeakPtr {
   }
 
   operator bool() const { return !expired(); }
+
+ private:
+  T* ptr_ = nullptr;
+  BaseControl* block_ = nullptr;
+
+  void destroy() {
+    if (block_ == nullptr) {
+      return;
+    }
+    --block_->weak_count;
+    if (block_->weak_count == 0 && block_->shared_count == 0) {
+      block_->impl(BaseControl::Switch::Deleter, block_);
+      ;
+    }
+    ptr_ = nullptr;
+    block_ = nullptr;
+  }
+
+  template <typename>
+  friend class WeakPtr;
+
+  template <typename>
+  friend class SharedPtr;
 };
